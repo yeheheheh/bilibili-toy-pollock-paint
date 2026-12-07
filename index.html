@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>泼墨画板 · 像波洛克一样甩颜料</title>
+<!-- Toy JS SDK：提供 getAuthorRelation（关注检测）与 navigate（跳转）等能力
+     标记 data-toy-sdk 供 toy-follow-gate.js 识别，避免重复注入 -->
+<script src="//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js" data-toy-sdk="1"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; overflow: hidden; background: #fff; }
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+  #bg  { z-index: 0; }
+  #art { z-index: 1; cursor: crosshair; }
+
+  #hint {
+    position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%); z-index: 3;
+    padding: 12px 16px; border-radius: 14px; max-width: 88vw;
+    background: rgba(255, 255, 255, .82);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    box-shadow: 0 4px 24px rgba(0, 0, 0, .10);
+    font: 13px/2 "PingFang SC", "Microsoft YaHei", -apple-system, "Segoe UI", sans-serif;
+    color: #555; letter-spacing: .02em; text-align: center;
+    pointer-events: none; transition: opacity .9s ease;
+  }
+  #hint.hide { opacity: 0; }
+  #hint b { color: #111; font-weight: 600; }
+
+  /* 底部工具条：移动端必需的大触控目标 */
+  #bar {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    z-index: 4; display: flex; gap: 10px; align-items: center;
+    padding: 8px 12px; border-radius: 999px;
+    background: rgba(255, 255, 255, .86);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    box-shadow: 0 6px 28px rgba(0, 0, 0, .13);
+    transition: opacity .5s ease, transform .5s ease;
+  }
+  #bar button {
+    min-width: 60px; height: 42px; padding: 0 14px;
+    border: 0; border-radius: 999px; cursor: pointer;
+    background: #f2f2f4; color: #222;
+    font: 600 14px/1 "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+    transition: background .16s, transform .1s;
+  }
+  #bar button:active { transform: scale(.94); background: #e4e4e8; }
+  #bar button.primary { background: #111; color: #fff; }
+  #bar button.primary:active { background: #333; }
+  #bar .dot {
+    width: 30px; height: 30px; border-radius: 50%;
+    border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.14), 0 2px 6px rgba(0,0,0,.12);
+    flex: 0 0 auto;
+  }
+  body.settled #bar { opacity: .32; }
+  body.settled #bar:active, body.settled #bar:hover { opacity: 1; }
+
+  /* 关注引导浮层的样式由 toy-follow-gate.js 自动注入 */
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="art"></canvas>
+
+<div id="hint">
+  <b>手指划过屏幕，甩出一幅抽象画</b><br>
+  单击 = 换随机颜色 · 双击 = 清空
+</div>
+
+<div id="bar">
+  <span class="dot" id="dot" title="当前颜色"></span>
+  <button id="btnColor">换色</button>
+  <button id="btnSave">保存</button>
+  <button id="btnClear" class="primary">清空</button>
+</div>
+
+<!-- 关注引导浮层由 toy-follow-gate.js 自动注入 -->
+
+<!-- 关注门禁模块：提供关注检测、引导浮层与保存守卫 -->
+<script src="toy-follow-gate.js"></script>
+
+<script>
+(function () {
+  'use strict';
+
+  var bgCanvas = document.getElementById('bg');
+  var artCanvas = document.getElementById('art');
+  var bctx = bgCanvas.getContext('2d');
+  var ctx = artCanvas.getContext('2d');
+  var hint = document.getElementById('hint');
+  var dot = document.getElementById('dot');
+
+  /* ---------- 关注门禁初始化 ----------
+     只在「保存」这一步做关注引导；绘画、换色、清空全部不受限。
+     合规依据：Toy 开发者 FAQ Q17 —— 不得锁死基础功能，须保留无需交互即可见的内容。
+  */
+  var gate = ToyFollowGate.create({
+    action: '保存',
+    authorName: '鸢苑-',                  // 拿不到 mid 时用于文案提示
+    authorMid: '486499841',               // 用于「关注并保存」跳转作者主页
+    emoji: '🎨',
+    title: '画得不错嘛',
+    desc: '关注我之后，就能把这张画存进相册啦',
+    allowText: '关注并保存',
+    skipText: '先不关注，继续画',
+    retryText: '我已关注，继续保存',
+    onAllow: function () { savePNG(); }   // 校验通过 → 真正落盘
+  });
+  gate.warmup();
+
+  var W = 1, H = 1, DPR = 1, prevDPR = 1;
+
+  /* ---------- 状态 ---------- */
+  var currentcolor = '#111111';
+  var backgroundcolor = '#FFFFFF';
+
+  var NEW_SIZE_INFLUENCE = 0.5;                 // 线宽平滑系数
+  var MID_POINT_PUSH = 0.25;                    // 控制点过冲系数
+  var maxLineWidth = 50 + Math.random() * 50;   // 每次打开随机 50~100
+
+  var startX = 0, startY = 0, endX = 0, endY = 0;
+  var sizeM = 0;
+  var beginWait = true;
+  var lastTap = 0;
+  var settled = false;   // 首次落笔后工具条自动淡出
+
+  /* ---------- 画布尺寸（双画布：底色 + 笔迹） ---------- */
+  function resize() {
+    var snapW = artCanvas.width, snapH = artCanvas.height, snap = null;
+    if (snapW > 1 && snapH > 1) {
+      snap = document.createElement('canvas');
+      snap.width = snapW; snap.height = snapH;
+      snap.getContext('2d').drawImage(artCanvas, 0, 0);
+    }
+    W = window.innerWidth; H = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+    [bgCanvas, artCanvas].forEach(function (cv) {
+      cv.width = Math.max(1, Math.round(W * DPR));
+      cv.height = Math.max(1, Math.round(H * DPR));
+      cv.style.width = W + 'px';
+      cv.style.height = H + 'px';
+    });
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bctx.fillStyle = backgroundcolor;
+    bctx.fillRect(0, 0, W, H);
+
+    if (snap) {
+      ctx.drawImage(snap, 0, 0, snapW, snapH, 0, 0, snapW / prevDPR, snapH / prevDPR);
+    }
+    prevDPR = DPR;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 260); });
+
+  /* ---------- 绘制原语 ---------- */
+  function fillEllipse(cx, cy, rx, ry, rot, color) {
+    if (rx <= 0 || ry <= 0) return;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, rot || 0, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  /* 一笔：三次贝塞尔主笔触 + 随机溅点 */
+  function splat(x1, y1, x2, y2, x3, y3, d, dx, dy) {
+    ctx.strokeStyle = currentcolor;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(d, 0.3);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.bezierCurveTo(x3, y3, x2, y2, x2, y2);
+    ctx.stroke();
+
+    var dd = Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+    var angle = Math.atan2(dy, dx);
+    var slow = Math.sqrt(dx * dx + dy * dy) < 10;
+
+    var n = Math.floor(5 * Math.pow(Math.random(), 4));
+    for (var i = 0; i < n; i++) {
+      var ox = dd * 4 * (Math.pow(Math.random(), 2) - 0.5);
+      var oy = dd * 4 * (Math.pow(Math.random(), 2) - 0.5);
+      var jx = Math.random() - 0.5;
+      var jy = Math.random() - 0.5;
+      var size = d * (0.05 + Math.random());
+      fillEllipse(x1 + ox + jx, y1 + oy + jy, size, size, angle, currentcolor);
+
+      if (slow) {
+        var ex = x1 + size * Math.cos(angle);
+        var ey = y1 + size * Math.sin(angle);
+        fillEllipse(ex, ey, size * (0.9 + Math.random()), size * (0.9 + Math.random()), 0, currentcolor);
+      }
+    }
+  }
+
+  /* ---------- 指针输入 ---------- */
+  function pointerPos(e) {
+    var r = artCanvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  function onMove(x, y) {
+    if (beginWait) {
+      startX = endX = x;
+      startY = endY = y;
+      beginWait = false;
+      return;
+    }
+    var midX = (endX - startX) * (1 + MID_POINT_PUSH) + startX;
+    var midY = (endY - startY) * (1 + MID_POINT_PUSH) + startY;
+    startX = endX; startY = endY;
+    endX = x; endY = y;
+
+    var distance = Math.ceil(Math.sqrt((endX - startX) * (endX - startX) + (endY - startY) * (endY - startY)));
+    var newSize = (distance === 0) ? maxLineWidth / 90 : maxLineWidth / distance;
+    sizeM = NEW_SIZE_INFLUENCE * newSize + (1 - NEW_SIZE_INFLUENCE) * sizeM;
+
+    splat(startX, startY, endX, endY, midX, midY, sizeM, endX - startX, endY - startY);
+  }
+
+  artCanvas.addEventListener('pointermove', function (e) {
+    if (e.pointerType !== 'mouse' && !e.isPrimary) return;
+    var p = pointerPos(e);
+    onMove(p.x, p.y);
+  });
+
+  artCanvas.addEventListener('pointerdown', function (e) {
+    if (e.pointerType !== 'mouse' && !e.isPrimary) return;
+    e.preventDefault();
+    hideHint();
+    if (!settled) { settled = true; setTimeout(function () { document.body.classList.add('settled'); }, 2600); }
+
+    var p = pointerPos(e);
+    var now = performance.now();
+    if (now - lastTap < 300 && now - lastTap > 0) {
+      clearAll();
+    } else {
+      currentcolor = randomColor();
+      updateDot();
+      endX = p.x; endY = p.y;
+    }
+    lastTap = now;
+    try { artCanvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  });
+
+  /* ---------- 清空 / 背景 / 导出 ---------- */
+  function clearArt() { ctx.clearRect(0, 0, W, H); }
+  function clearAll() {
+    clearArt();
+    backgroundcolor = '#FFFFFF';
+    bctx.fillStyle = backgroundcolor;
+    bctx.fillRect(0, 0, W, H);
+  }
+  function randomColor() {
+    var h = Math.random() * 360;
+    var s = 55 + Math.random() * 40;
+    var l = 35 + Math.random() * 30;
+    return 'hsl(' + h.toFixed(1) + ',' + s.toFixed(1) + '%,' + l.toFixed(1) + '%)';
+  }
+  function updateDot() { dot.style.background = currentcolor; }
+
+  function savePNG() {
+    var out = document.createElement('canvas');
+    out.width = artCanvas.width; out.height = artCanvas.height;
+    var octx = out.getContext('2d');
+    octx.drawImage(bgCanvas, 0, 0);
+    octx.drawImage(artCanvas, 0, 0);
+
+    var url = out.toDataURL('image/png');
+    // 移动端优先走分享面板，失败则退回下载
+    try {
+      out.toBlob(function (blob) {
+        if (!blob) { fallbackDownload(url); return; }
+        var file = new File([blob], 'pollock.png', { type: 'image/png' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: '我的泼墨画' }).catch(function () { fallbackDownload(url); });
+        } else {
+          fallbackDownload(url);
+        }
+      }, 'image/png');
+    } catch (err) {
+      fallbackDownload(url);
+    }
+  }
+
+  /* 保存入口：交给关注门禁校验，通过后才真正落盘 */
+  function requestSave() {
+    var btn = document.getElementById('btnSave');
+    btn.disabled = true;
+    var original = btn.textContent;
+    btn.textContent = '检查中…';
+
+    function restore() { btn.disabled = false; btn.textContent = original; }
+
+    gate.guard(
+      function () { restore(); savePNG(); },   // 已关注 / 无法判定 → 落盘
+      restore                                  // 明确未关注 → 恢复按钮，浮层由模块弹出
+    );
+  }
+
+  function fallbackDownload(url) {
+    var a = document.createElement('a');
+    a.download = 'pollock-' + Date.now() + '.png';
+    a.href = url;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  /* ---------- 工具条 ---------- */
+  document.getElementById('btnColor').addEventListener('click', function (e) {
+    e.stopPropagation();
+    currentcolor = randomColor();
+    updateDot();
+    hideHint();
+  });
+  document.getElementById('btnSave').addEventListener('click', function (e) {
+    e.stopPropagation();
+    requestSave();
+  });
+  document.getElementById('btnClear').addEventListener('click', function (e) {
+    e.stopPropagation();
+    clearAll();
+  });
+
+  /* ---------- 键盘（桌面端） ---------- */
+  window.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var k = e.key;
+    if (k === 'Enter') { requestSave(); return; }
+    if (k === ' ' || k === 'Spacebar' || k === 'Escape') { clearArt(); e.preventDefault(); return; }
+    if (k === '?' || k === 'h') { hint.classList.toggle('hide'); return; }
+    if (k === 'r' || k === 'R') { clearAll(); return; }
+    if (k === 'c' || k === 'C') { currentcolor = randomColor(); updateDot(); }
+  });
+
+  /* ---------- 帮助浮层 ---------- */
+  function hideHint() { hint.classList.add('hide'); }
+  setTimeout(hideHint, 9000);
+
+  updateDot();
+  resize();
+})();
+</script>
+</body>
+</html>
